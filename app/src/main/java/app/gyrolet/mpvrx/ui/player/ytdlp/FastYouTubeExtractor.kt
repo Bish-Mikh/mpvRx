@@ -35,6 +35,7 @@ object FastYouTubeExtractor {
   private const val MAX_TARGET_HEIGHT = 2160
   private const val USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+  private const val PROBE_USER_AGENT = "mpv/0.40.0"
   private val RESOLUTION_REGEX = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
 
   private data class CacheEntry(
@@ -59,6 +60,13 @@ object FastYouTubeExtractor {
       .writeTimeout(8, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
+      .build()
+  }
+
+  private val probeClient: OkHttpClient by lazy {
+    httpClient.newBuilder()
+      .connectTimeout(4, TimeUnit.SECONDS)
+      .readTimeout(4, TimeUnit.SECONDS)
       .build()
   }
 
@@ -117,6 +125,36 @@ object FastYouTubeExtractor {
     }
   }
 
+  fun invalidate(rawUrl: String) {
+    val url = rawUrl.trim()
+    synchronized(cacheLock) {
+      cache.remove(url)
+    }
+  }
+
+  private fun isStreamPlayable(url: String, isHls: Boolean = false): Boolean {
+    return try {
+      val builder =
+        okhttp3.Request.Builder()
+          .url(url)
+          .get()
+          .header("User-Agent", PROBE_USER_AGENT)
+      if (!isHls) {
+        builder.header("Range", "bytes=0-0")
+      }
+      probeClient.newCall(builder.build()).execute().use { resp ->
+        val ok = resp.code in 200..299
+        if (!ok) {
+          Log.w(TAG, "Stream probe failed (HTTP ${resp.code}, hls=$isHls)")
+        }
+        ok
+      }
+    } catch (t: Throwable) {
+      Log.w(TAG, "Stream probe error (hls=$isHls): ${t.message}")
+      false
+    }
+  }
+
   fun isYouTubeVideoUrl(rawUrl: String): Boolean {
     val trimmed = rawUrl.trim()
     if (!trimmed.startsWith("http://", ignoreCase = true) &&
@@ -165,7 +203,7 @@ object FastYouTubeExtractor {
       val hls = runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
 
       if (streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM) {
-        if (hls != null) {
+        if (hls != null && isStreamPlayable(hls, isHls = true)) {
           val elapsed = SystemClock.elapsedRealtime() - startedAt
           Log.i(TAG, "Resolved YouTube LIVE HLS in ${elapsed}ms")
           return FastYouTubeResult(
@@ -176,7 +214,7 @@ object FastYouTubeExtractor {
             elapsedMs = elapsed,
           )
         }
-        Log.w(TAG, "YouTube LIVE stream had no HLS URL; falling back to yt-dlp")
+        Log.w(TAG, "YouTube LIVE stream had no playable HLS URL; falling back to yt-dlp")
         return null
       }
 
@@ -205,8 +243,11 @@ object FastYouTubeExtractor {
       val bestVideo = selectBestVideo(cappedVideoOnly)
       val bestAudio = selectBestAudio(validAudioOnly)
 
-      val result =
-        if (bestVideo != null && bestAudio != null) {
+      var result: FastYouTubeResult? = null
+
+      // 1. Prefer best DASH video + audio if both pass a 1-byte HTTP probe (avoids 403 VISIONOS attestation gate).
+      if (bestVideo != null && bestAudio != null) {
+        if (isStreamPlayable(bestVideo.content) && isStreamPlayable(bestAudio.content)) {
           val h = effectiveHeight(bestVideo)
           val elapsed = SystemClock.elapsedRealtime() - startedAt
           Log.i(
@@ -214,20 +255,65 @@ object FastYouTubeExtractor {
             "Resolved YouTube ${h}p@${bestVideo.fps} (${bestVideo.format?.suffix}) + " +
               "audio ${bestAudio.averageBitrate}kbps (${bestAudio.format?.suffix}) in ${elapsed}ms",
           )
+          result =
+            FastYouTubeResult(
+              videoUrl = bestVideo.content,
+              audioUrl = bestAudio.content,
+              title = title,
+              height = h,
+              elapsedMs = elapsed,
+            )
+        } else {
+          // Try a non-VISIONOS DASH pair if available.
+          val altVideo = selectBestVideo(cappedVideoOnly.filter { !it.content.contains("c=VISIONOS") })
+          val altAudio = selectBestAudio(validAudioOnly.filter { !it.content.contains("c=VISIONOS") })
+          if (altVideo != null &&
+            altAudio != null &&
+            isStreamPlayable(altVideo.content) &&
+            isStreamPlayable(altAudio.content)
+          ) {
+            val h = effectiveHeight(altVideo)
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            Log.i(
+              TAG,
+              "Resolved YouTube alt DASH ${h}p@${altVideo.fps} (${altVideo.format?.suffix}) + " +
+                "audio ${altAudio.averageBitrate}kbps in ${elapsed}ms",
+            )
+            result =
+              FastYouTubeResult(
+                videoUrl = altVideo.content,
+                audioUrl = altAudio.content,
+                title = title,
+                height = h,
+                elapsedMs = elapsed,
+              )
+          }
+        }
+      }
+
+      // 2. If DASH was attestation-gated (HTTP 403), try adaptive HLS manifest (fast, high-res, no yt-dlp).
+      if (result == null && hls != null && isStreamPlayable(hls, isHls = true)) {
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        Log.i(TAG, "Resolved YouTube HLS fallback in ${elapsed}ms")
+        result =
           FastYouTubeResult(
-            videoUrl = bestVideo.content,
-            audioUrl = bestAudio.content,
+            videoUrl = hls,
+            audioUrl = null,
             title = title,
-            height = h,
+            height = 0,
             elapsedMs = elapsed,
           )
-        } else {
-          val validMuxed = rawMuxed.filter { it.isUrl && !it.content.isNullOrBlank() }
-          val bestMuxed = selectBestVideo(validMuxed)
-          if (bestMuxed != null) {
-            val h = effectiveHeight(bestMuxed)
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
-            Log.i(TAG, "Resolved YouTube muxed ${h}p in ${elapsed}ms")
+      }
+
+      // 3. Try muxed stream if playable.
+      if (result == null) {
+        val validMuxed = rawMuxed.filter { it.isUrl && !it.content.isNullOrBlank() }
+        val bestMuxed = selectBestVideo(validMuxed)
+        if (bestMuxed != null && isStreamPlayable(bestMuxed.content)) {
+          val h = effectiveHeight(bestMuxed)
+          val elapsed = SystemClock.elapsedRealtime() - startedAt
+          Log.i(TAG, "Resolved YouTube muxed ${h}p in ${elapsed}ms")
+          result =
             FastYouTubeResult(
               videoUrl = bestMuxed.content,
               audioUrl = null,
@@ -235,28 +321,19 @@ object FastYouTubeExtractor {
               height = h,
               elapsedMs = elapsed,
             )
-          } else if (hls != null) {
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
-            Log.i(TAG, "Resolved YouTube HLS fallback in ${elapsed}ms")
-            FastYouTubeResult(
-              videoUrl = hls,
-              audioUrl = null,
-              title = title,
-              height = 0,
-              elapsedMs = elapsed,
-            )
-          } else {
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
-            Log.w(
-              TAG,
-              "No playable streams from NewPipeExtractor in ${elapsed}ms " +
-                "(type=$streamType, rawVideoOnly=${rawVideoOnly.size}, validVideoOnly=${validVideoOnly.size}, " +
-                "rawAudioOnly=${rawAudioOnly.size}, validAudioOnly=${validAudioOnly.size}, " +
-                "rawMuxed=${rawMuxed.size}, hls=false); falling back to yt-dlp",
-            )
-            return null
-          }
         }
+      }
+
+      if (result == null) {
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        Log.w(
+          TAG,
+          "No playable (non-403) streams from NewPipeExtractor in ${elapsed}ms " +
+            "(type=$streamType, rawVideoOnly=${rawVideoOnly.size}, rawAudioOnly=${rawAudioOnly.size}, " +
+            "rawMuxed=${rawMuxed.size}, hasHls=${hls != null}); falling back to yt-dlp",
+        )
+        return null
+      }
 
       synchronized(cacheLock) {
         cache[url] = CacheEntry(result, SystemClock.elapsedRealtime() + CACHE_TTL_MS)
