@@ -113,3 +113,5 @@
 -dontwarn jdk.dynalink.**
 -dontwarn java.awt.**
 -dontwarn javax.swing.**
+-keep class * extends com.google.protobuf.GeneratedMessageLite { *; }
+-keep class org.schabi.newpipe.extractor.services.youtube.protos.** { *; }
