@@ -3,6 +3,8 @@ package app.gyrolet.mpvrx.ui.player.ytdlp
 import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
+import okhttp3.ConnectionPool
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -17,6 +19,8 @@ import org.schabi.newpipe.extractor.stream.AudioStream
 import org.schabi.newpipe.extractor.stream.AudioTrackType
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
+import java.net.Inet4Address
+import java.net.InetAddress
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 
@@ -53,10 +57,21 @@ object FastYouTubeExtractor {
   @Volatile
   private var initialized = false
 
+  private val ipv4PreferredDns =
+    object : Dns {
+      override fun lookup(hostname: String): List<InetAddress> {
+        val all = Dns.SYSTEM.lookup(hostname)
+        val v4 = all.filterIsInstance<Inet4Address>()
+        return v4.ifEmpty { all }
+      }
+    }
+
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
+      .dns(ipv4PreferredDns)
+      .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
       .connectTimeout(8, TimeUnit.SECONDS)
-      .readTimeout(12, TimeUnit.SECONDS)
+      .readTimeout(15, TimeUnit.SECONDS)
       .writeTimeout(8, TimeUnit.SECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
@@ -249,16 +264,18 @@ object FastYouTubeExtractor {
       if (bestVideo != null && bestAudio != null) {
         if (isStreamPlayable(bestVideo.content) && isStreamPlayable(bestAudio.content)) {
           val h = effectiveHeight(bestVideo)
+          val proxiedVideo = YouTubeChunkedProxy.wrap(bestVideo.content, httpClient)
+          val proxiedAudio = YouTubeChunkedProxy.wrap(bestAudio.content, httpClient)
           val elapsed = SystemClock.elapsedRealtime() - startedAt
           Log.i(
             TAG,
             "Resolved YouTube ${h}p@${bestVideo.fps} (${bestVideo.format?.suffix}) + " +
-              "audio ${bestAudio.averageBitrate}kbps (${bestAudio.format?.suffix}) in ${elapsed}ms",
+              "audio ${bestAudio.averageBitrate}kbps (${bestAudio.format?.suffix}) [chunked-proxy] in ${elapsed}ms",
           )
           result =
             FastYouTubeResult(
-              videoUrl = bestVideo.content,
-              audioUrl = bestAudio.content,
+              videoUrl = proxiedVideo,
+              audioUrl = proxiedAudio,
               title = title,
               height = h,
               elapsedMs = elapsed,
@@ -273,16 +290,18 @@ object FastYouTubeExtractor {
             isStreamPlayable(altAudio.content)
           ) {
             val h = effectiveHeight(altVideo)
+            val proxiedVideo = YouTubeChunkedProxy.wrap(altVideo.content, httpClient)
+            val proxiedAudio = YouTubeChunkedProxy.wrap(altAudio.content, httpClient)
             val elapsed = SystemClock.elapsedRealtime() - startedAt
             Log.i(
               TAG,
               "Resolved YouTube alt DASH ${h}p@${altVideo.fps} (${altVideo.format?.suffix}) + " +
-                "audio ${altAudio.averageBitrate}kbps in ${elapsed}ms",
+                "audio ${altAudio.averageBitrate}kbps [chunked-proxy] in ${elapsed}ms",
             )
             result =
               FastYouTubeResult(
-                videoUrl = altVideo.content,
-                audioUrl = altAudio.content,
+                videoUrl = proxiedVideo,
+                audioUrl = proxiedAudio,
                 title = title,
                 height = h,
                 elapsedMs = elapsed,
@@ -311,11 +330,12 @@ object FastYouTubeExtractor {
         val bestMuxed = selectBestVideo(validMuxed)
         if (bestMuxed != null && isStreamPlayable(bestMuxed.content)) {
           val h = effectiveHeight(bestMuxed)
+          val proxiedMuxed = YouTubeChunkedProxy.wrap(bestMuxed.content, httpClient)
           val elapsed = SystemClock.elapsedRealtime() - startedAt
-          Log.i(TAG, "Resolved YouTube muxed ${h}p in ${elapsed}ms")
+          Log.i(TAG, "Resolved YouTube muxed ${h}p [chunked-proxy] in ${elapsed}ms")
           result =
             FastYouTubeResult(
-              videoUrl = bestMuxed.content,
+              videoUrl = proxiedMuxed,
               audioUrl = null,
               title = title,
               height = h,
