@@ -35,6 +35,7 @@ object FastYouTubeExtractor {
   private const val MAX_TARGET_HEIGHT = 2160
   private const val USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
+  private val RESOLUTION_REGEX = Regex("(\\d{3,4})p", RegexOption.IGNORE_CASE)
 
   private data class CacheEntry(
     val result: FastYouTubeResult,
@@ -117,26 +118,32 @@ object FastYouTubeExtractor {
   }
 
   fun isYouTubeVideoUrl(rawUrl: String): Boolean {
-    if (!rawUrl.startsWith("http://", ignoreCase = true) &&
-      !rawUrl.startsWith("https://", ignoreCase = true)
+    val trimmed = rawUrl.trim()
+    if (!trimmed.startsWith("http://", ignoreCase = true) &&
+      !trimmed.startsWith("https://", ignoreCase = true)
     ) {
       return false
     }
-    val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+    val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
     val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
     val path = uri.path.orEmpty()
     return when {
       host == "youtu.be" -> path.trim('/').isNotEmpty()
-      host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" -> {
+      host == "youtube.com" ||
+        host == "m.youtube.com" ||
+        host == "music.youtube.com" ||
+        host == "youtube-nocookie.com" -> {
         (path == "/watch" && !uri.getQueryParameter("v").isNullOrBlank()) ||
           path.startsWith("/shorts/") ||
-          path.startsWith("/live/")
+          path.startsWith("/live/") ||
+          path.startsWith("/embed/")
       }
       else -> false
     }
   }
 
-  fun resolve(url: String): FastYouTubeResult? {
+  fun resolve(rawUrl: String): FastYouTubeResult? {
+    val url = rawUrl.trim()
     val startedAt = SystemClock.elapsedRealtime()
     val now = SystemClock.elapsedRealtime()
     synchronized(cacheLock) {
@@ -148,16 +155,17 @@ object FastYouTubeExtractor {
     }
 
     return try {
+      Log.d(TAG, "Resolving YouTube URL: $url")
       ensureInitialized()
       val extractor = ServiceList.YouTube.getStreamExtractor(url)
       extractor.fetchPage()
 
       val title = runCatching { extractor.name }.getOrNull()?.takeIf { it.isNotBlank() }
       val streamType = runCatching { extractor.streamType }.getOrNull()
+      val hls = runCatching { extractor.hlsUrl }.getOrNull()?.takeIf { it.isNotBlank() }
 
       if (streamType == StreamType.LIVE_STREAM || streamType == StreamType.AUDIO_LIVE_STREAM) {
-        val hls = runCatching { extractor.hlsUrl }.getOrNull()
-        if (!hls.isNullOrBlank()) {
+        if (hls != null) {
           val elapsed = SystemClock.elapsedRealtime() - startedAt
           Log.i(TAG, "Resolved YouTube LIVE HLS in ${elapsed}ms")
           return FastYouTubeResult(
@@ -168,48 +176,86 @@ object FastYouTubeExtractor {
             elapsedMs = elapsed,
           )
         }
+        Log.w(TAG, "YouTube LIVE stream had no HLS URL; falling back to yt-dlp")
         return null
       }
 
-      val videoOnly =
-        runCatching { extractor.videoOnlyStreams }.getOrDefault(Collections.emptyList())
-          .filter { it.isUrl && !it.content.isNullOrBlank() && it.height in 1..MAX_TARGET_HEIGHT }
-      val audioOnly =
-        runCatching { extractor.audioStreams }.getOrDefault(Collections.emptyList())
-          .filter { it.isUrl && !it.content.isNullOrBlank() }
+      val rawVideoOnly =
+        runCatching { extractor.videoOnlyStreams }
+          .onFailure { Log.w(TAG, "extractor.videoOnlyStreams failed", it) }
+          .getOrDefault(Collections.emptyList())
+      val rawAudioOnly =
+        runCatching { extractor.audioStreams }
+          .onFailure { Log.w(TAG, "extractor.audioStreams failed", it) }
+          .getOrDefault(Collections.emptyList())
+      val rawMuxed =
+        runCatching { extractor.videoStreams }
+          .onFailure { Log.w(TAG, "extractor.videoStreams failed", it) }
+          .getOrDefault(Collections.emptyList())
 
-      val bestVideo = selectBestVideo(videoOnly)
-      val bestAudio = selectBestAudio(audioOnly)
+      val validVideoOnly =
+        rawVideoOnly.filter { it.isUrl && !it.content.isNullOrBlank() }
+      val cappedVideoOnly =
+        validVideoOnly
+          .filter { effectiveHeight(it) in 1..MAX_TARGET_HEIGHT }
+          .ifEmpty { validVideoOnly }
+      val validAudioOnly =
+        rawAudioOnly.filter { it.isUrl && !it.content.isNullOrBlank() }
+
+      val bestVideo = selectBestVideo(cappedVideoOnly)
+      val bestAudio = selectBestAudio(validAudioOnly)
 
       val result =
         if (bestVideo != null && bestAudio != null) {
+          val h = effectiveHeight(bestVideo)
           val elapsed = SystemClock.elapsedRealtime() - startedAt
           Log.i(
             TAG,
-            "Resolved YouTube ${bestVideo.height}p@${bestVideo.fps} (${bestVideo.format?.suffix}) + " +
+            "Resolved YouTube ${h}p@${bestVideo.fps} (${bestVideo.format?.suffix}) + " +
               "audio ${bestAudio.averageBitrate}kbps (${bestAudio.format?.suffix}) in ${elapsed}ms",
           )
           FastYouTubeResult(
             videoUrl = bestVideo.content,
             audioUrl = bestAudio.content,
             title = title,
-            height = bestVideo.height,
+            height = h,
             elapsedMs = elapsed,
           )
         } else {
-          val muxed =
-            runCatching { extractor.videoStreams }.getOrDefault(Collections.emptyList())
-              .filter { it.isUrl && !it.content.isNullOrBlank() }
-          val bestMuxed = selectBestVideo(muxed) ?: return null
-          val elapsed = SystemClock.elapsedRealtime() - startedAt
-          Log.i(TAG, "Resolved YouTube muxed ${bestMuxed.height}p in ${elapsed}ms")
-          FastYouTubeResult(
-            videoUrl = bestMuxed.content,
-            audioUrl = null,
-            title = title,
-            height = bestMuxed.height,
-            elapsedMs = elapsed,
-          )
+          val validMuxed = rawMuxed.filter { it.isUrl && !it.content.isNullOrBlank() }
+          val bestMuxed = selectBestVideo(validMuxed)
+          if (bestMuxed != null) {
+            val h = effectiveHeight(bestMuxed)
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            Log.i(TAG, "Resolved YouTube muxed ${h}p in ${elapsed}ms")
+            FastYouTubeResult(
+              videoUrl = bestMuxed.content,
+              audioUrl = null,
+              title = title,
+              height = h,
+              elapsedMs = elapsed,
+            )
+          } else if (hls != null) {
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            Log.i(TAG, "Resolved YouTube HLS fallback in ${elapsed}ms")
+            FastYouTubeResult(
+              videoUrl = hls,
+              audioUrl = null,
+              title = title,
+              height = 0,
+              elapsedMs = elapsed,
+            )
+          } else {
+            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            Log.w(
+              TAG,
+              "No playable streams from NewPipeExtractor in ${elapsed}ms " +
+                "(type=$streamType, rawVideoOnly=${rawVideoOnly.size}, validVideoOnly=${validVideoOnly.size}, " +
+                "rawAudioOnly=${rawAudioOnly.size}, validAudioOnly=${validAudioOnly.size}, " +
+                "rawMuxed=${rawMuxed.size}, hls=false); falling back to yt-dlp",
+            )
+            return null
+          }
         }
 
       synchronized(cacheLock) {
@@ -223,10 +269,19 @@ object FastYouTubeExtractor {
     }
   }
 
+  private fun effectiveHeight(stream: VideoStream): Int {
+    if (stream.height > 0) return stream.height
+    return RESOLUTION_REGEX.find(stream.resolution.orEmpty())
+      ?.groupValues
+      ?.getOrNull(1)
+      ?.toIntOrNull()
+      ?: 0
+  }
+
   private fun selectBestVideo(streams: List<VideoStream>): VideoStream? =
     streams.maxWithOrNull(
       compareBy<VideoStream>(
-        { it.height },
+        { effectiveHeight(it) },
         { it.fps },
         { if (it.format == MediaFormat.WEBM) 2 else if (it.format == MediaFormat.MPEG_4) 1 else 0 },
         { it.bitrate },

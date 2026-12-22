@@ -444,7 +444,7 @@ dependencies {
   implementation(libs.timber)
   implementation(libs.okhttp)
   implementation(libs.jsoup)
-  implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.1")
+  implementation("com.github.teamnewpipe:NewPipeExtractor:v0.27.2")
   implementation(libs.androidx.media3.common)
   implementation(libs.androidx.media3.exoplayer.core)
   implementation(libs.androidx.media3.exoplayer.hls)

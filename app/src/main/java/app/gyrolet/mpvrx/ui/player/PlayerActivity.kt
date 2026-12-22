@@ -7221,9 +7221,17 @@ class PlayerActivity :
     val ytdlpSource =
       sequenceOf(item.originalUri, item.playableUri)
         .firstOrNull(YtdlpManager::requiresYtdlp)
-    val requiresYtdlp = ytdlpSource != null
+    val fastResolvedYouTube =
+      if (ytdlpSource != null && app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.isYouTubeVideoUrl(ytdlpSource)) {
+        withContext(Dispatchers.IO) {
+          app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.resolve(ytdlpSource) != null
+        }
+      } else {
+        false
+      }
+    val requiresYtdlp = ytdlpSource != null && !fastResolvedYouTube
     val ytdlpReady =
-      if (ytdlpSource != null) {
+      if (requiresYtdlp && ytdlpSource != null) {
         YtdlpManager.prepareForPlayback(this, ytdlpSource) { line ->
           line.trim().takeIf { it.isNotEmpty() }?.let { message -> Log.d(TAG, message) }
         }

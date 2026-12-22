@@ -4821,8 +4821,11 @@ object PlaybackSession : MPVLib.EventObserver {
     }
 
     if (!item.playableUri.startsWith("content://")) {
-      if (app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.isYouTubeVideoUrl(item.playableUri)) {
-        val fast = app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.resolve(item.playableUri)
+      val fastYtUrl =
+        sequenceOf(item.playableUri, item.originalUri)
+          .firstOrNull(app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor::isYouTubeVideoUrl)
+      if (fastYtUrl != null) {
+        val fast = app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.resolve(fastYtUrl)
         if (fast != null) {
           return ResolvedPlayable(
             uri = fast.videoUrl,
