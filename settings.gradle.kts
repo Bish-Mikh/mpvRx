@@ -50,6 +50,8 @@ dependencyResolutionManagement {
         includeGroup("com.github.K1rakishou")
         includeGroup("com.github.thegrizzlylabs")
         includeGroup("com.github.nanihadesuka.LazyColumnScrollbar")
+        includeGroup("com.github.teamnewpipe")
+        includeGroup("com.github.TeamNewPipe.NewPipeExtractor")
       }
     }
   }

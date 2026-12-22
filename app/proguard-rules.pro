@@ -102,3 +102,9 @@
     java.lang.Object writeReplace();
     java.lang.Object readResolve();
 }
+
+# NewPipeExtractor (Fast YouTube Extractor)
+-keep class org.mozilla.javascript.** { *; }
+-keep class org.mozilla.classfile.ClassFileWriter
+-dontwarn org.mozilla.javascript.tools.**
+-dontwarn org.schabi.newpipe.extractor.**

@@ -431,6 +431,9 @@ object PlaybackSession : MPVLib.EventObserver {
   private data class ResolvedPlayable(
     val uri: String,
     val registration: NetworkStreamRegistration? = null,
+    val directAudioUrl: String? = null,
+    val directTitle: String? = null,
+    val directSkipYtdl: Boolean = false,
   )
 
   /** The detach-time hwdec and vd-lavc-skipframe values, restored with the next renderer. */
@@ -2152,6 +2155,9 @@ object PlaybackSession : MPVLib.EventObserver {
               flattenEditions = flattenEditions,
               startWhenLoaded = startWhenLoaded,
               cueSheet = cueSheet,
+              directAudioUrl = resolved.directAudioUrl,
+              directTitle = resolved.directTitle,
+              directSkipYtdl = resolved.directSkipYtdl,
             )
           if (generation >= 0L) {
             previous = activeNetworkStream
@@ -2189,6 +2195,9 @@ object PlaybackSession : MPVLib.EventObserver {
     flattenEditions: Boolean = false,
     startWhenLoaded: Boolean = false,
     cueSheet: File? = null,
+    directAudioUrl: String? = null,
+    directTitle: String? = null,
+    directSkipYtdl: Boolean = false,
   ): Long {
     val smbPath =
       item?.networkSource?.let { source ->
@@ -2241,6 +2250,7 @@ object PlaybackSession : MPVLib.EventObserver {
       // yt-dlp URLs, but keep decoder/surface deferral for ordinary local and direct streams.
       val ytdlVideoRequiresSelection =
         selectVideoForNewFile &&
+          !directSkipYtdl &&
           app.gyrolet.mpvrx.ui.player.ytdlp.YtdlpManager
             .requiresYtdlp(playableUri)
 
@@ -2321,7 +2331,7 @@ object PlaybackSession : MPVLib.EventObserver {
         MPVLib.setPropertyString("http-header-fields", nextHttpHeaders)
         appliedHttpHeaderFields = nextHttpHeaders
       }
-      MPVLib.setPropertyString("force-media-title", "")
+      MPVLib.setPropertyString("force-media-title", directTitle.orEmpty())
       MPVLib.setPropertyString("user-data/mpvrx/original-path", smbPath ?: resolvedItem.originalUri)
 
       if (!rendererOutputReady) {
@@ -2356,6 +2366,12 @@ object PlaybackSession : MPVLib.EventObserver {
           )
           initialPosition?.let { add("start=$it") }
           cueSheet?.path?.let { add("chapters-file=%${it.toByteArray().size}%$it") }
+          if (directSkipYtdl) {
+            add("ytdl=no")
+            directAudioUrl?.takeIf { it.isNotBlank() }?.let {
+              add("audio-file=%${it.toByteArray().size}%$it")
+            }
+          }
           // Keep ordinary files on mpv's fast path. Only files with no indexed duration need
           // bounded stream probing; loadfile scopes these options to the current file.
           if (shouldProbeMissingDuration(resolvedItem, playableUri)) {
@@ -4804,7 +4820,20 @@ object PlaybackSession : MPVLib.EventObserver {
       return ResolvedPlayable(refreshedUri)
     }
 
-    if (!item.playableUri.startsWith("content://")) return ResolvedPlayable(item.playableUri)
+    if (!item.playableUri.startsWith("content://")) {
+      if (app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.isYouTubeVideoUrl(item.playableUri)) {
+        val fast = app.gyrolet.mpvrx.ui.player.ytdlp.FastYouTubeExtractor.resolve(item.playableUri)
+        if (fast != null) {
+          return ResolvedPlayable(
+            uri = fast.videoUrl,
+            directAudioUrl = fast.audioUrl,
+            directTitle = fast.title,
+            directSkipYtdl = true,
+          )
+        }
+      }
+      return ResolvedPlayable(item.playableUri)
+    }
     val context = applicationContext ?: return ResolvedPlayable(item.playableUri)
     return ResolvedPlayable(Uri.parse(item.playableUri).openContentFd(context) ?: item.playableUri)
   }
