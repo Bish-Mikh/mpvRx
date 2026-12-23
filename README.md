@@ -1,3 +1,21 @@
+## ⚡ mpvRx Fast (Custom High-Speed YouTube Fork)
+
+[![Latest Release](https://img.shields.io/github/v/release/Bish-Mikh/mpvRx?label=Download%20mpvRx%20Fast&style=for-the-badge)](https://github.com/Bish-Mikh/mpvRx/releases/latest)
+
+**mpvRx Fast** (`app.gyrolet.mpvrx.fast`) is a performance-focused fork of [mpvRx](https://github.com/Riteshp2001/mpvRx) engineered for near-instant, buffer-free 4K/1440p YouTube playback directly inside `mpv` on Android (`arm64-v8a`)—with **zero Termux**, **zero QuickJS**, and **zero `yt-dlp` cold-start lag**.
+
+### Key Engineering Improvements
+- **Native Fast YouTube Extraction (`FastYouTubeExtractor`)**: Integrates `NewPipeExtractor v0.27.2` natively in-process, resolving 4K@60 + 160 kbps Opus streams and starting playback in **~1.7 seconds** (bypassing `yt-dlp` on the fast path while preserving fallback).
+- **Anti-Throttling Local Chunked Proxy (`YouTubeChunkedProxy`)**: Runs a lightweight in-app `127.0.0.1` HTTP/2 loopback proxy using YouTube's native `&range=start-end&rn=N` 512 KiB chunking over IPv4-preferred DNS—eliminating `googlevideo.com` IPv6 throttling, slow seeks, and `HTTP 403` errors.
+- **Playability Pre-Probe & Multi-Audio Support**: Performs a fast 1-byte playability probe to skip attestation-gated (`VISIONOS`) streams cleanly, with R8/ProGuard keep rules for protobuf `GeneratedMessageLite` (`xtags_`) so multi-audio YouTube videos parse reliably.
+- **Side-by-Side Package & Custom `mpv.conf` / GLSL Shaders**: Uses `app.gyrolet.mpvrx.fast` so it installs cleanly alongside upstream `mpvRx` with full `/sdcard/mpv/` shader and Lua script support, and pairs seamlessly with YouTube ReVanced's External Downloader hook.
+
+### Quick Install
+1. Download `mpvRx-Fast-arm64-v8a-release.apk` from the [**Latest Release**](https://github.com/Bish-Mikh/mpvRx/releases/latest).
+2. Install on any `arm64-v8a` Android device (installs side-by-side with stock `mpvRx`).
+3. *(Optional)* In YouTube ReVanced → **Settings → ReVanced → Player → External downloads**, set Downloader package name to `app.gyrolet.mpvrx.fast`.
+
+---
 <div align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/readme/hero-dark.svg">
