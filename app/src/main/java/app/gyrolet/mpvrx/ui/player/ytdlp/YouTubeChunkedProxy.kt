@@ -12,22 +12,20 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.Collections
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Localhost HTTP/1.1 range-chunking proxy for YouTube googlevideo.com DASH streams.
  *
- * YouTube throttles single open-ended HTTP GET requests on many DASH streams.
- * By slicing upstream requests into bounded Range chunks (512 KiB initial, 2 MiB steady-state)
- * over a persistent IPv4 HTTP/2 OkHttp connection pool, libmpv receives full line-rate throughput
- * and fast seeks without changing libmpv or yt-dlp.
+ * Uses YouTube's native `&range=start-end&rn=N` query parameters (matching NewPipe/ExoPlayer)
+ * with 512 KiB chunks over a persistent IPv4 HTTP/2 OkHttp connection pool to avoid both
+ * open-ended range throttling and HTTP 403 rejections on large Range headers.
  */
 object YouTubeChunkedProxy {
   private const val TAG = "YouTubeChunkedProxy"
-  private const val FIRST_CHUNK_BYTES = 512L * 1024L
-  private const val STEADY_CHUNK_BYTES = 2L * 1024L * 1024L
+  private const val CHUNK_BYTES = 512L * 1024L
   private const val COPY_BUFFER_BYTES = 64 * 1024
   private const val MAX_REGISTERED_STREAMS = 64
   private const val STREAM_USER_AGENT = "mpv/0.40.0"
@@ -38,6 +36,7 @@ object YouTubeChunkedProxy {
   private data class UpstreamStream(
     val url: String,
     @Volatile var contentLength: Long,
+    val requestCounter: AtomicInteger = AtomicInteger(0),
   )
 
   private val idCounter = AtomicLong(1L)
@@ -125,6 +124,11 @@ object YouTubeChunkedProxy {
     runCatching {
       Uri.parse(url).getQueryParameter("clen")?.toLongOrNull()?.takeIf { it > 0L }
     }.getOrNull()
+
+  private fun buildRangeUrl(baseUrl: String, start: Long, end: Long, rn: Int): String {
+    val sep = if (baseUrl.contains('?')) '&' else '?'
+    return "$baseUrl${sep}range=$start-$end&rn=$rn"
+  }
 
   private fun probeContentLength(url: String, client: OkHttpClient): Long {
     return try {
@@ -234,29 +238,26 @@ object YouTubeChunkedProxy {
 
         val buf = ByteArray(COPY_BUFFER_BYTES)
         var cursor = start
-        var isFirstChunk = true
 
         while (cursor <= end) {
-          val chunkBytes = if (isFirstChunk) FIRST_CHUNK_BYTES else STEADY_CHUNK_BYTES
-          val chunkEnd = minOf(cursor + chunkBytes - 1L, end)
-          isFirstChunk = false
-
+          val chunkEnd = minOf(cursor + CHUNK_BYTES - 1L, end)
           var fetched = false
           var attempt = 0
           while (!fetched && attempt < 3) {
             attempt++
+            val rn = stream.requestCounter.incrementAndGet()
+            val chunkUrl = buildRangeUrl(stream.url, cursor, chunkEnd, rn)
             val req =
               Request.Builder()
-                .url(stream.url)
+                .url(chunkUrl)
                 .get()
                 .header("User-Agent", STREAM_USER_AGENT)
-                .header("Range", "bytes=$cursor-$chunkEnd")
                 .build()
             try {
               client.newCall(req).execute().use { resp ->
                 if (resp.code !in 200..299) {
                   if (attempt >= 3) {
-                    Log.w(TAG, "Upstream HTTP ${resp.code} at $cursor-$chunkEnd")
+                    Log.w(TAG, "Upstream HTTP ${resp.code} at $cursor-$chunkEnd (rn=$rn)")
                     return
                   }
                 } else {
@@ -274,8 +275,7 @@ object YouTubeChunkedProxy {
                   fetched = true
                 }
               }
-            } catch (e: IOException) {
-              // Downstream socket closed (e.g. mpv seeked) or transient upstream blip.
+            } catch (_: IOException) {
               if (sock.isClosed || sock.isOutputShutdown) return
               if (attempt >= 3) return
             }
